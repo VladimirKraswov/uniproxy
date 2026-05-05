@@ -1,6 +1,6 @@
 #!/bin/bash
 
-PROXY="http://192.168.31.3:8080"
+PROXY="http://localhost:8080"
 CACHE_API="${PROXY}/__cache__"
 TMPDIR=$(mktemp -d)
 cd $TMPDIR
@@ -55,7 +55,7 @@ for i in 1 2 3; do
     python3 -m venv venv$i
 done
 for i in 1 2 3; do
-    (source venv$i/bin/activate && pip install --no-cache-dir --trusted-host 192.168.31.3 -i ${PROXY}/pypi/simple/ requests > /dev/null 2>&1) &
+    (source venv$i/bin/activate && pip install --no-cache-dir --trusted-host localhost -i ${PROXY}/pypi/simple/ requests > /dev/null 2>&1) &
 done
 wait
 # проверяем, что во всех venv пакет появился

@@ -1,0 +1,11 @@
+{
+  "listen": ":8080",
+  "cache_dir": "/tmp/uniproxy_cache",
+  "upstreams": [
+    {
+      "prefix": "/pypi/",
+      "target": "https://pypi.org/",
+      "cache_ttl": 0
+    }
+  ]
+}
