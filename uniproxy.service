@@ -1,0 +1,13 @@
+[Unit]
+Description=UniProxy - Universal Caching Proxy
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/uniproxy /etc/uniproxy/config.json
+Restart=always
+User=root
+WorkingDirectory=/opt/uniproxy
+
+[Install]
+WantedBy=multi-user.target

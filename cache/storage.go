@@ -19,14 +19,21 @@ func NewFileStorage(dir string) *FileStorage {
     return &FileStorage{Dir: dir}
 }
 
-// Path возвращает полный путь к файлу кеша
-func (fs *FileStorage) Path(key string) string {
-    return filepath.Join(fs.Dir, key+".http")
+// Path возвращает полный путь к файлу кеша и проверяет на выход за пределы директории
+func (fs *FileStorage) Path(key string) (string, error) {
+    if strings.Contains(key, "..") || strings.Contains(key, "/") || strings.Contains(key, "\\") {
+        return "", fmt.Errorf("invalid key")
+    }
+    return filepath.Join(fs.Dir, key+".http"), nil
 }
 
 // Exists проверяет существование файла
 func (fs *FileStorage) Exists(key string) bool {
-    _, err := os.Stat(fs.Path(key))
+    path, err := fs.Path(key)
+    if err != nil {
+        return false
+    }
+    _, err = os.Stat(path)
     return err == nil
 }
 
@@ -35,7 +42,11 @@ func (fs *FileStorage) IsFresh(key string, ttl int) bool {
     if ttl == 0 {
         return true
     }
-    info, err := os.Stat(fs.Path(key))
+    path, err := fs.Path(key)
+    if err != nil {
+        return false
+    }
+    info, err := os.Stat(path)
     if err != nil {
         return false
     }
@@ -44,12 +55,20 @@ func (fs *FileStorage) IsFresh(key string, ttl int) bool {
 
 // Open открывает файл кеша для чтения
 func (fs *FileStorage) Open(key string) (*os.File, error) {
-    return os.Open(fs.Path(key))
+    path, err := fs.Path(key)
+    if err != nil {
+        return nil, err
+    }
+    return os.Open(path)
 }
 
 // Delete удаляет файл кеша
 func (fs *FileStorage) Delete(key string) error {
-    return os.Remove(fs.Path(key))
+    path, err := fs.Path(key)
+    if err != nil {
+        return err
+    }
+    return os.Remove(path)
 }
 
 // Clear удаляет все файлы
@@ -70,6 +89,9 @@ func (fs *FileStorage) Clear() (int, error) {
 
 // CreateCacheFile создает временный файл и записывает в него заголовки
 func (fs *FileStorage) CreateCacheFile(key string, resp *http.Response) (*os.File, error) {
+    if strings.Contains(key, "..") || strings.Contains(key, "/") || strings.Contains(key, "\\") {
+        return nil, fmt.Errorf("invalid key")
+    }
     tmpPath := filepath.Join(fs.Dir, "tmp-"+key+".tmp")
     file, err := os.Create(tmpPath)
     if err != nil {
@@ -95,6 +117,9 @@ func (fs *FileStorage) CreateCacheFile(key string, resp *http.Response) (*os.Fil
 
 // FinalizeCacheFile переименовывает временный файл в финальный
 func (fs *FileStorage) FinalizeCacheFile(key, tmpPath string) error {
-    finalPath := fs.Path(key)
+    finalPath, err := fs.Path(key)
+    if err != nil {
+        return err
+    }
     return os.Rename(tmpPath, finalPath)
 }

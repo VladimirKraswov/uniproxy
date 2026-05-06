@@ -5,6 +5,7 @@ import (
     "net/http"
     "os"
     "path/filepath"
+    "sort"
     "strings"
     "sync"
     "time"
@@ -111,6 +112,33 @@ func (m *MetadataStore) Filter(search, filterType, sortField, order string) []*C
 
         result = append(result, info)
     }
+
+    // Сортировка
+    sort.Slice(result, func(i, j int) bool {
+        a, b := result[i], result[j]
+        var less bool
+        switch sortField {
+        case "name":
+            less = a.PackageName < b.PackageName
+        case "size":
+            less = a.Size < b.Size
+        case "created_at":
+            less = a.CreatedAt.Before(b.CreatedAt)
+        case "last_accessed":
+            less = a.LastAccessed.Before(b.LastAccessed)
+        case "access_count":
+            less = a.AccessCount < b.AccessCount
+        case "origin":
+            less = a.Origin < b.Origin
+        default:
+            less = a.PackageName < b.PackageName
+        }
+
+        if order == "desc" {
+            return !less
+        }
+        return less
+    })
 
     return result
 }

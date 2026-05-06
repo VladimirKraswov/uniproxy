@@ -12,32 +12,26 @@ import (
     "sync/atomic"
 
     "uniproxy/cache"
-    "uniproxy/config"
+    "uniproxy/upstream"
 )
 
 func (r *Router) handleProxy(w http.ResponseWriter, req *http.Request) {
     path := req.URL.Path
 
     // Обычный прокси-запрос
-    var upstream *config.Upstream
-    for i := range r.cfg.Upstreams {
-        if strings.HasPrefix(path, r.cfg.Upstreams[i].Prefix) {
-            upstream = &r.cfg.Upstreams[i]
-            break
-        }
-    }
-    if upstream == nil {
+    u := upstream.Select(path, r.cfg.Upstreams)
+    if u == nil {
         log.Printf("no upstream for path: %s", path)
         http.Error(w, "no upstream for path", http.StatusBadGateway)
         return
     }
 
-    target, err := url.Parse(upstream.Target)
+    target, err := url.Parse(u.Target)
     if err != nil {
         http.Error(w, "bad upstream URL", http.StatusInternalServerError)
         return
     }
-    newPath := target.Path + strings.TrimPrefix(path, upstream.Prefix)
+    newPath := target.Path + strings.TrimPrefix(path, u.Prefix)
     proxyURL := target.Scheme + "://" + target.Host + newPath
     if req.URL.RawQuery != "" {
         proxyURL += "?" + req.URL.RawQuery
@@ -58,7 +52,7 @@ func (r *Router) handleProxy(w http.ResponseWriter, req *http.Request) {
         return r.httpClient.Do(uReq)
     }
 
-    resp, cached, unlock, err := r.cacheManager.GetOrDownload(key, proxyURL, upstream.CacheTTL, downloadFn)
+    resp, cached, unlock, err := r.cacheManager.GetOrDownload(key, proxyURL, u.CacheTTL, downloadFn)
     if err != nil {
         log.Printf("proxy error: %v", err)
         http.Error(w, err.Error(), http.StatusBadGateway)
@@ -84,7 +78,7 @@ func (r *Router) handleProxy(w http.ResponseWriter, req *http.Request) {
     // Определяем, нужно ли кешировать ответ (только если не из кеша уже)
     shouldCache := false
     var tmpFile *os.File
-    if !cached && req.Method == http.MethodGet && upstream.CacheTTL >= 0 {
+    if !cached && req.Method == http.MethodGet && u.CacheTTL >= 0 {
         if resp.StatusCode == http.StatusOK {
             if req.Header.Get("Range") == "" {
                 shouldCache = true
@@ -118,7 +112,7 @@ func (r *Router) handleProxy(w http.ResponseWriter, req *http.Request) {
         bodyReader = io.TeeReader(resp.Body, tmpFile)
     }
 
-    _, err = io.Copy(w, bodyReader)
+    written, err := io.Copy(w, bodyReader)
 
     if shouldCache {
         tmpFile.Close()
@@ -129,14 +123,16 @@ func (r *Router) handleProxy(w http.ResponseWriter, req *http.Request) {
                     Hash:        key,
                     URL:         proxyURL,
                     Method:      req.Method,
-                    TTL:         upstream.CacheTTL,
+                    TTL:         u.CacheTTL,
                     StatusCode:  resp.StatusCode,
                     ContentType: resp.Header.Get("Content-Type"),
+                    Size:        written,
                 }
-                if fi, err := os.Stat(r.cacheManager.Storage.Path(key)); err == nil {
-                    info.Size = fi.Size()
-                    info.CreatedAt = fi.ModTime()
-                    info.LastAccessed = fi.ModTime()
+                if cachePath, err := r.cacheManager.Storage.Path(key); err == nil {
+                    if fi, err := os.Stat(cachePath); err == nil {
+                        info.CreatedAt = fi.ModTime()
+                        info.LastAccessed = fi.ModTime()
+                    }
                 }
                 r.cacheManager.Metadata.Set(key, info)
             } else {
