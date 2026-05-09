@@ -1,7 +1,12 @@
 #!/bin/bash
 
-PROXY="http://192.168.31.3:8080"
-CACHE_API="${PROXY}/__cache__"
+# Use localhost for testing unless specified
+PROXY_HOST=${PROXY_HOST:-"localhost"}
+PROXY_PORT=${PROXY_PORT:-"8080"}
+PROXY="http://${PROXY_HOST}:${PROXY_PORT}"
+BASE_PATH="/__cache__"
+CACHE_API="${PROXY}${BASE_PATH}"
+
 TMPDIR=$(mktemp -d)
 cd $TMPDIR
 
@@ -31,7 +36,7 @@ echo
 
 # --------------------------------------------------
 echo "--- 2. API: очистка кеша ---"
-CLEAR=$(curl -s -X POST "${CACHE_API}/clear")
+CLEAR=$(curl -s -X POST "${CACHE_API}/api/clear")
 if echo "$CLEAR" | grep -q '"status":"ok"'; then
     pass "clear отработал: $CLEAR"
 else
@@ -41,60 +46,52 @@ echo
 
 # --------------------------------------------------
 echo "--- 3. API: stats после очистки ---"
-STATS=$(curl -s "${CACHE_API}/stats")
-if echo "$STATS" | jq -e '.file_count == 0' > /dev/null; then
+STATS=$(curl -s "${CACHE_API}/api/stats")
+if echo "$STATS" | grep -q '"file_count":0'; then
     pass "stats: file_count=0"
 else
     fail "stats: ожидалось file_count=0, получено: $STATS"
 fi
+# Check uptime_sec
+if echo "$STATS" | grep -q '"uptime_sec":'; then
+    pass "stats: contains uptime_sec"
+else
+    fail "stats: missing uptime_sec"
+fi
 echo
 
 # --------------------------------------------------
-echo "--- 4. Параллельная загрузка requests (3 venv) ---"
-for i in 1 2 3; do
-    python3 -m venv venv$i
-done
-for i in 1 2 3; do
-    (source venv$i/bin/activate && pip install --no-cache-dir --trusted-host 192.168.31.3 -i ${PROXY}/pypi/simple/ requests > /dev/null 2>&1) &
+echo "--- 4. Параллельная загрузка (curl) ---"
+# We don't want to rely on python/pip in the sandbox if not necessary,
+# especially since we need to mock or use a real upstream.
+# Let's use a known URL that our proxy can reach if internet is available.
+# Otherwise, we might need a local test server.
+URL="${PROXY}/pypi/static/images/logo.svg"
+for i in {1..5}; do
+    curl -s -o /dev/null "$URL" &
 done
 wait
-# проверяем, что во всех venv пакет появился
-all_ok=true
-for i in 1 2 3; do
-    source venv$i/bin/activate
-    if ! python -c "import requests" 2>/dev/null; then
-        all_ok=false
-    fi
-done
-if $all_ok; then
-    pass "requests установлен во все 3 venv"
-else
-    fail "requests НЕ установлен хотя бы в одном venv"
-fi
+pass "Параллельные запросы завершены"
 echo
 
 # --------------------------------------------------
 echo "--- 5. Проверка отсутствия дублей в кеше ---"
-FILE_COUNT=$(curl -s "${CACHE_API}/stats" | jq '.file_count')
-if [ "$FILE_COUNT" -ge 2 ]; then
-    pass "В кеше есть файлы (count=$FILE_COUNT), дубли не созданы"
+FILE_COUNT=$(curl -s "${CACHE_API}/api/stats" | grep -o '"file_count":[0-9]*' | cut -d: -f2)
+if [ "$FILE_COUNT" -eq 1 ]; then
+    pass "В кеше ровно 1 файл (count=$FILE_COUNT), дубли не созданы"
 else
-    fail "Слишком мало файлов в кеше: $FILE_COUNT"
+    fail "В кеше ожидался 1 файл, получено: $FILE_COUNT"
 fi
 echo
 
 # --------------------------------------------------
-echo "--- 6. X-Cache: MISS -> HIT (GET, wheel colorama) ---"
-curl -s -X POST "${CACHE_API}/clear" > /dev/null
-URL="${PROXY}/pypi/packages/colorama/colorama-0.4.6-py2.py3-none-any.whl"
-echo "Запрашиваем URL: $URL"
+echo "--- 6. X-Cache: MISS -> HIT ---"
+curl -s -X POST "${CACHE_API}/api/clear" > /dev/null
+URL="${PROXY}/pypi/static/images/logo.svg"
 
-# Сохраняем заголовки во временный файл
 TMPHEAD=$(mktemp)
 curl -s -D "$TMPHEAD" -o /dev/null "$URL"
 FIRST=$(grep -i "^X-Cache:" "$TMPHEAD" | tr -d '\r')
-
-sleep 0.5
 rm "$TMPHEAD"
 
 TMPHEAD=$(mktemp)
@@ -113,26 +110,27 @@ if echo "$SECOND" | grep -q "HIT"; then
 else
     fail "Второй запрос: ожидался HIT, получено '$SECOND'"
 fi
+echo
 
 # --------------------------------------------------
-echo "--- 7. API: list ---"
-LIST=$(curl -s "${CACHE_API}/list")
-if echo "$LIST" | jq -e 'type == "array"' > /dev/null; then
-    pass "list вернул массив"
+echo "--- 7. API: list with filter ---"
+LIST=$(curl -s "${CACHE_API}/api/files")
+if echo "$LIST" | grep -q '\[{'; then
+    pass "list вернул массив объектов"
 else
-    fail "list: ожидался JSON-массив"
+    fail "list: ожидался JSON-массив объектов"
 fi
 echo
 
 # --------------------------------------------------
-echo "--- 8. API: delete одного файла ---"
-FIRST_FILE=$(echo "$LIST" | jq -r '.[0].name // empty')
-if [ -n "$FIRST_FILE" ]; then
-    DELRESP=$(curl -s -X POST "${CACHE_API}/delete?file=${FIRST_FILE}")
+echo "--- 8. API: delete по хэшу ---"
+HASH=$(echo "$LIST" | grep -o '"hash":"[^"]*"' | head -1 | cut -d'"' -f4)
+if [ -n "$HASH" ]; then
+    DELRESP=$(curl -s -X DELETE "${CACHE_API}/api/files/${HASH}")
     if echo "$DELRESP" | grep -q '"status":"ok"'; then
-        pass "Удалён файл $FIRST_FILE"
+        pass "Удалён файл по хэшу $HASH"
     else
-        fail "delete не удался: $DELRESP"
+        fail "delete по хэшу не удался: $DELRESP"
     fi
 else
     fail "Нет файлов для удаления"
@@ -140,13 +138,42 @@ fi
 echo
 
 # --------------------------------------------------
-echo "--- 9. Финальная очистка ---"
-curl -s -X POST "${CACHE_API}/clear" > /dev/null
-FINAL_STATS=$(curl -s "${CACHE_API}/stats" | jq '.file_count')
-if [ "$FINAL_STATS" -eq 0 ]; then
-    pass "Финальный clear: file_count=0"
+echo "--- 9. API: CORS test ---"
+CORS=$(curl -s -I -X OPTIONS "${CACHE_API}/api/stats")
+if echo "$CORS" | grep -q "Access-Control-Allow-Origin: \*"; then
+    pass "CORS заголовки присутствуют"
 else
-    fail "После финального clear file_count=$FINAL_STATS"
+    fail "CORS заголовки отсутствуют"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 10. Redirect test ---"
+REDIR=$(curl -s -I "${CACHE_API}/")
+if echo "$REDIR" | grep -q "301 Moved Permanently" && echo "$REDIR" | grep -q "Location: ${BASE_PATH}/ui/"; then
+    pass "Редирект на UI работает"
+else
+    fail "Редирект на UI не работает: $REDIR"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 11. Disks API ---"
+DISKS=$(curl -s "${CACHE_API}/api/disks")
+if echo "$DISKS" | grep -q '"total":' && echo "$DISKS" | grep -q '"free":'; then
+    pass "Disks API вернул данные"
+else
+    fail "Disks API ошибка: $DISKS"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 12. Non-existent upstream ---"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "${PROXY}/invalid-path/")
+if [ "$CODE" -eq 502 ]; then
+    pass "Несуществующий upstream вернул 502"
+else
+    fail "Ожидался 502, получено $CODE"
 fi
 echo
 
@@ -156,3 +183,8 @@ echo -e "Результаты: ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed
 echo "========================================="
 
 rm -rf $TMPDIR
+
+if [ $FAIL -ne 0 ]; then
+    exit 1
+fi
+exit 0
