@@ -1,0 +1,104 @@
+# Сам скрипт и его вывод
+.codebundleignore
+bundle-code.js
+codebundle.txt
+
+# Папки проекта (исключаем — это либо библиотеки, либо UI, либо серверная часть)
+fish_speech/
+fish_speech_server/
+fish_speech_web_ui/
+checkpoints/
+config/
+docker/
+input_ref/
+references/
+results/
+scripts/
+setup/
+tools/
+tests/
+
+# VCS
+.git/
+.github/
+.gitlab/
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+.venv.bak/
+.venv-proxy/
+.venv-session/
+.venv-tools/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# JS
+node_modules/
+dist/
+build/
+.next/
+coverage/
+
+# Логи и темп
+*.log
+tmp/
+temp/
+cache/
+
+# Lock-файлы
+uv.lock
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Сгенерированное
+.project-root
+
+# ML артефакты
+*.pkl
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.weights
+*.safetensors
+checkpoint.json
+
+# Архивы
+*.zip *.rar *.7z *.tar *.gz *.bz2 *.xz
+
+# Медиа
+*.png *.jpg *.jpeg *.gif *.webp *.ico
+*.mp4 *.mp3 *.wav *.mov *.avi
+*.woff *.woff2 *.ttf *.eot *.otf
+
+# Документы
+*.pdf *.doc *.docx *.xls *.xlsx *.ppt *.pptx
+
+# Стили и разметка (если не нужны)
+*.css *.scss *.sass *.less *.html
+
+# CSV/JSON с метриками (если не нужны)
+*.csv
+*.json
+
+# Markdown (оставь !README.md если хочешь)
+*.md
+
+.torchinductor/

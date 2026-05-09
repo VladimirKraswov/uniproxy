@@ -1,0 +1,947 @@
+=== CODE BUNDLE ===
+root: /Volumes/Extend/work/uniproxy
+ignore: .codebundleignore
+generated: 2026-05-08T20:17:47.982Z
+
+
+
+path: /.gitignore
+----------------------------------------
+
+
+
+path: /api/handlers.go
+----------------------------------------
+package api
+
+import (
+    "encoding/json"
+    "fmt"
+    "net/http"
+    "sort"
+    "strings"
+    "sync/atomic"
+    "time"
+
+    "uniproxy/cache"
+)
+
+func (r *Router) handlePing(w http.ResponseWriter, req *http.Request) {
+    w.Write([]byte("pong"))
+}
+
+func (r *Router) handleOldStats(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    stats := map[string]interface{}{
+        "file_count": r.cacheManager.Metadata.Count(),
+        "total_size": r.cacheManager.Metadata.TotalSize(),
+        "cache_dir":  r.cacheManager.Storage.Dir,
+    }
+    json.NewEncoder(w).Encode(stats)
+}
+
+func (r *Router) handleOldList(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    items := r.cacheManager.Metadata.List()
+    type fileInfo struct {
+        Name string `json:"name"`
+        Size int64  `json:"size"`
+    }
+    files := make([]fileInfo, 0)
+    for _, item := range items {
+        files = append(files, fileInfo{
+            Name: item.Hash + ".http",
+            Size: item.Size,
+        })
+    }
+    sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+    json.NewEncoder(w).Encode(files)
+}
+
+func (r *Router) handleOldClear(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    deleted, _ := r.cacheManager.Storage.Clear()
+    r.cacheManager.Metadata.Clear()
+    w.Write([]byte(fmt.Sprintf(`{"status":"ok","deleted":%d}`, deleted)))
+}
+
+func (r *Router) handleOldDelete(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    filename := req.URL.Query().Get("file")
+    if filename == "" {
+        http.Error(w, "missing 'file' parameter", http.StatusBadRequest)
+        return
+    }
+    hash := strings.TrimSuffix(filename, ".http")
+    if err := r.cacheManager.Storage.Delete(hash); err != nil {
+        http.Error(w, "cannot delete file", http.StatusInternalServerError)
+        return
+    }
+    r.cacheManager.Metadata.Delete(hash)
+    w.Write([]byte(`{"status":"ok","deleted":"` + filename + `"}`))
+}
+
+func (r *Router) handleStats(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    stats := map[string]interface{}{
+        "hit_count":   atomic.LoadInt64(&r.stats.HitCount),
+        "miss_count":  atomic.LoadInt64(&r.stats.MissCount),
+        "file_count":  r.cacheManager.Metadata.Count(),
+        "total_size":  r.cacheManager.Metadata.TotalSize(),
+        "uptime_sec":  int64(time.Since(r.startTime).Seconds()),
+    }
+    json.NewEncoder(w).Encode(stats)
+}
+
+func (r *Router) handleFiles(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    search := req.URL.Query().Get("search")
+    filterType := req.URL.Query().Get("filter")
+    sortField := req.URL.Query().Get("sort")
+    order := req.URL.Query().Get("order")
+
+    list := r.cacheManager.Metadata.Filter(search, filterType, sortField, order)
+    if list == nil {
+        list = make([]*cache.CacheFileInfo, 0)
+    }
+    json.NewEncoder(w).Encode(list)
+}
+
+func (r *Router) handleFileByHash(w http.ResponseWriter, req *http.Request) {
+    hash := strings.TrimPrefix(req.URL.Path, "/__cache__/api/files/")
+    if req.Method == http.MethodDelete {
+        if err := r.cacheManager.Storage.Delete(hash); err != nil {
+            http.Error(w, err.Error(), http.StatusInternalServerError)
+            return
+        }
+        r.cacheManager.Metadata.Delete(hash)
+        w.WriteHeader(http.StatusNoContent)
+        return
+    }
+    w.Header().Set("Content-Type", "application/json")
+    info := r.cacheManager.Metadata.Get(hash)
+    if info == nil {
+        http.NotFound(w, req)
+        return
+    }
+    json.NewEncoder(w).Encode(info)
+}
+
+func (r *Router) handleClear(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    deleted, _ := r.cacheManager.Storage.Clear()
+    r.cacheManager.Metadata.Clear()
+    w.Write([]byte(fmt.Sprintf(`{"status":"ok","deleted":%d}`, deleted)))
+}
+
+func (r *Router) handleConfig(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(r.cfg)
+}
+
+func (r *Router) handleDisks(w http.ResponseWriter, req *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    // Заглушка
+    w.Write([]byte(`[]`))
+}
+
+
+path: /api/proxy.go
+----------------------------------------
+package api
+
+import (
+    "crypto/sha256"
+    "fmt"
+    "io"
+    "log"
+    "net/http"
+    "net/url"
+    "os"
+    "strings"
+    "sync/atomic"
+
+    "uniproxy/cache"
+    "uniproxy/upstream"
+)
+
+func (r *Router) handleProxy(w http.ResponseWriter, req *http.Request) {
+    path := req.URL.Path
+
+    // Обычный прокси-запрос
+    u := upstream.Select(path, r.cfg.Upstreams)
+    if u == nil {
+        log.Printf("no upstream for path: %s", path)
+        http.Error(w, "no upstream for path", http.StatusBadGateway)
+        return
+    }
+
+    target, err := url.Parse(u.Target)
+    if err != nil {
+        http.Error(w, "bad upstream URL", http.StatusInternalServerError)
+        return
+    }
+    newPath := target.Path + strings.TrimPrefix(path, u.Prefix)
+    proxyURL := target.Scheme + "://" + target.Host + newPath
+    if req.URL.RawQuery != "" {
+        proxyURL += "?" + req.URL.RawQuery
+    }
+
+    key := r.cacheKey(req.Method, proxyURL)
+
+    downloadFn := func() (*http.Response, error) {
+        atomic.AddInt64(&r.stats.MissCount, 1)
+
+        uReq, err := http.NewRequestWithContext(req.Context(), req.Method, proxyURL, req.Body)
+        if err != nil {
+            return nil, err
+        }
+        uReq.Header = req.Header.Clone()
+        uReq.Host = target.Host
+
+        return r.httpClient.Do(uReq)
+    }
+
+    resp, cached, unlock, err := r.cacheManager.GetOrDownload(key, proxyURL, u.CacheTTL, downloadFn)
+    if err != nil {
+        log.Printf("proxy error: %v", err)
+        http.Error(w, err.Error(), http.StatusBadGateway)
+        return
+    }
+    defer unlock()
+    defer resp.Body.Close()
+
+    if cached {
+        atomic.AddInt64(&r.stats.HitCount, 1)
+        w.Header().Set("X-Cache", "HIT")
+    } else {
+        w.Header().Set("X-Cache", "MISS")
+    }
+
+    // Удаляем чужие X-Cache заголовки
+    for k := range resp.Header {
+        if strings.HasPrefix(strings.ToLower(k), "x-cache") {
+            delete(resp.Header, k)
+        }
+    }
+
+    // Определяем, нужно ли кешировать ответ (только если не из кеша уже)
+    shouldCache := false
+    var tmpFile *os.File
+    if !cached && req.Method == http.MethodGet && u.CacheTTL >= 0 {
+        if resp.StatusCode == http.StatusOK {
+            if req.Header.Get("Range") == "" {
+                shouldCache = true
+            }
+        } else if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+            shouldCache = true
+        }
+    }
+
+    if shouldCache {
+        tmpFile, err = r.cacheManager.Storage.CreateCacheFile(key, resp)
+        if err != nil {
+            log.Printf("create cache file error: %v", err)
+            shouldCache = false
+        }
+    }
+
+    // Удаляем наши внутренние заголовки перед отправкой клиенту
+    resp.Header.Del("X-UniProxy-URL")
+    resp.Header.Del("X-UniProxy-Method")
+
+    for k, vals := range resp.Header {
+        for _, v := range vals {
+            w.Header().Add(k, v)
+        }
+    }
+    w.WriteHeader(resp.StatusCode)
+
+    var bodyReader io.Reader = resp.Body
+    if shouldCache {
+        bodyReader = io.TeeReader(resp.Body, tmpFile)
+    }
+
+    written, err := io.Copy(w, bodyReader)
+
+    if shouldCache {
+        tmpFile.Close()
+        if err == nil {
+            if err := r.cacheManager.Storage.FinalizeCacheFile(key, tmpFile.Name()); err == nil {
+                // Создаём метаданные
+                info := &cache.CacheFileInfo{
+                    Hash:        key,
+                    URL:         proxyURL,
+                    Method:      req.Method,
+                    TTL:         u.CacheTTL,
+                    StatusCode:  resp.StatusCode,
+                    ContentType: resp.Header.Get("Content-Type"),
+                    Size:        written,
+                }
+                if cachePath, err := r.cacheManager.Storage.Path(key); err == nil {
+                    if fi, err := os.Stat(cachePath); err == nil {
+                        info.CreatedAt = fi.ModTime()
+                        info.LastAccessed = fi.ModTime()
+                    }
+                }
+                r.cacheManager.Metadata.Set(key, info)
+            } else {
+                os.Remove(tmpFile.Name())
+            }
+        } else {
+            log.Printf("copy error, not caching: %v", err)
+            os.Remove(tmpFile.Name())
+        }
+    }
+}
+
+func (r *Router) cacheKey(method, urlStr string) string {
+    hash := sha256.Sum256([]byte(method + ":" + urlStr))
+    return fmt.Sprintf("%x", hash)
+}
+
+
+path: /api/router.go
+----------------------------------------
+package api
+
+import (
+    "io/fs"
+    "net/http"
+    "time"
+
+    "uniproxy/cache"
+    "uniproxy/config"
+)
+
+// Stats содержит глобальную статистику
+type Stats struct {
+    HitCount   int64
+    MissCount  int64
+}
+
+type Router struct {
+    mux          *http.ServeMux
+    cfg          *config.Config
+    cacheManager *cache.Manager
+    stats        *Stats
+    startTime    time.Time
+    httpClient   *http.Client
+}
+
+func NewRouter(cfg *config.Config, cacheManager *cache.Manager, startTime time.Time) *Router {
+    r := &Router{
+        mux:          http.NewServeMux(),
+        cfg:          cfg,
+        cacheManager: cacheManager,
+        stats:        &Stats{},
+        startTime:    startTime,
+        httpClient: &http.Client{
+            CheckRedirect: func(req *http.Request, via []*http.Request) error {
+                return http.ErrUseLastResponse // не следуем редиректам
+            },
+            Transport: &http.Transport{
+                MaxIdleConns:        100,
+                IdleConnTimeout:     90 * time.Second,
+                MaxIdleConnsPerHost: 10,
+            },
+        },
+    }
+    r.registerRoutes()
+    return r
+}
+
+func (r *Router) registerRoutes() {
+    // Старые эндпоинты (обратная совместимость)
+    r.mux.HandleFunc("/__cache__/ping", r.handlePing)
+    r.mux.HandleFunc("/__cache__/stats", r.handleOldStats)
+    r.mux.HandleFunc("/__cache__/list", r.handleOldList)
+    r.mux.HandleFunc("/__cache__/clear", r.handleOldClear)
+    r.mux.HandleFunc("/__cache__/delete", r.handleOldDelete)
+
+    // Новые API эндпоинты
+    r.mux.HandleFunc("/__cache__/api/stats", r.handleStats)
+    r.mux.HandleFunc("/__cache__/api/files", r.handleFiles)
+    r.mux.HandleFunc("/__cache__/api/files/", r.handleFileByHash)
+    r.mux.HandleFunc("/__cache__/api/clear", r.handleClear)
+    r.mux.HandleFunc("/__cache__/api/config", r.handleConfig)
+    r.mux.HandleFunc("/__cache__/api/disks", r.handleDisks)
+
+    // Прокси-обработчик (для всех остальных путей)
+    r.mux.HandleFunc("/", r.handleProxy)
+}
+
+func (r *Router) HandleWebUI(webDir fs.FS) {
+    r.mux.Handle("/__cache__/ui/", http.StripPrefix("/__cache__/ui/",
+        http.FileServer(http.FS(webDir))))
+    r.mux.HandleFunc("/__cache__/", func(w http.ResponseWriter, req *http.Request) {
+        if req.URL.Path == "/__cache__/" {
+            http.Redirect(w, req, "/__cache__/ui/", http.StatusFound)
+        }
+    })
+}
+
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+    // CORS middleware
+    w.Header().Set("Access-Control-Allow-Origin", "*")
+    w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+    w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+
+    if req.Method == http.MethodOptions {
+        w.WriteHeader(http.StatusOK)
+        return
+    }
+
+    r.mux.ServeHTTP(w, req)
+}
+
+
+path: /go.mod
+----------------------------------------
+module uniproxy
+
+go 1.24.3
+
+
+path: /main.go
+----------------------------------------
+package main
+
+import (
+    "embed"
+    "fmt"
+    "io/fs"
+    "net/http"
+    "os"
+    "time"
+
+    "uniproxy/api"
+    "uniproxy/cache"
+    "uniproxy/config"
+)
+
+//go:embed webui/dist/*
+var webAssets embed.FS
+
+var startTime time.Time
+
+func main() {
+    startTime = time.Now()
+
+    // Загрузка конфигурации
+    configPath := "config.json"
+    if len(os.Args) > 1 {
+        configPath = os.Args[1]
+    }
+    cfg, err := config.Load(configPath)
+    if err != nil {
+        fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
+        os.Exit(1)
+    }
+
+    // Инициализация кеша
+    cacheManager := cache.NewManager(cfg.CacheDir)
+    // defer cacheManager.Close() // Add this method if needed
+
+    // Восстановление метаданных из существующих файлов
+    if err := cacheManager.RestoreMetadata(); err != nil {
+        fmt.Fprintf(os.Stderr, "Warning: failed to restore metadata: %v\n", err)
+    }
+
+    // Создание роутера
+    router := api.NewRouter(cfg, cacheManager, startTime)
+
+    // Встраивание Web UI
+    webDir, err := fs.Sub(webAssets, "webui/dist")
+    if err == nil {
+        router.HandleWebUI(webDir)
+    }
+
+    // Запуск сервера
+    fmt.Printf("UniProxy listening on %s (cache: %s)\n", cfg.Listen, cfg.CacheDir)
+    if err := http.ListenAndServe(cfg.Listen, router); err != nil {
+        fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
+        os.Exit(1)
+    }
+}
+
+
+path: /Makefile
+----------------------------------------
+.PHONY: build clean dev webui-build deploy
+
+TARGET_IP ?= 192.168.31.3
+TARGET_USER ?= root
+TARGET_BIN_DIR = /usr/local/bin
+TARGET_CONF_DIR = /etc/uniproxy
+TARGET_WORK_DIR = /opt/uniproxy
+
+# Сборка всего проекта
+build: webui-build
+	go build -o uniproxy main.go
+
+# Сборка только Web UI (заглушка для компиляции)
+webui-build:
+	mkdir -p webui/dist
+	touch webui/dist/index.html
+
+# Очистка
+clean:
+	rm -f uniproxy
+	rm -rf webui/dist
+
+# Запуск в режиме разработки
+dev:
+	go run main.go
+
+# Запуск бэкенда
+run:
+	go run main.go
+
+# Полный деплой одной командой
+deploy: build
+	ssh $(TARGET_USER)@$(TARGET_IP) "mkdir -p $(TARGET_CONF_DIR) $(TARGET_WORK_DIR) /var/cache/uniproxy"
+	scp uniproxy $(TARGET_USER)@$(TARGET_IP):$(TARGET_BIN_DIR)/uniproxy
+	scp config.json $(TARGET_USER)@$(TARGET_IP):$(TARGET_CONF_DIR)/config.json
+	scp uniproxy.service $(TARGET_USER)@$(TARGET_IP):/etc/systemd/system/uniproxy.service
+	ssh $(TARGET_USER)@$(TARGET_IP) "systemctl daemon-reload && systemctl enable uniproxy && systemctl restart uniproxy"
+
+# Установка (старый вариант для совместимости)
+install: deploy
+
+
+path: /test_cache_parallel.sh
+----------------------------------------
+#!/bin/bash
+
+PROXY="http://localhost:8080"
+CACHE_API="${PROXY}/__cache__"
+TMPDIR=$(mktemp -d)
+cd $TMPDIR
+
+PASS=0
+FAIL=0
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+NC='\033[0m'
+
+pass() { echo -e "${GREEN}[PASS]${NC} $1"; PASS=$((PASS+1)); }
+fail() { echo -e "${RED}[FAIL]${NC} $1"; FAIL=$((FAIL+1)); }
+
+echo "========================================="
+echo "  Тесты универсального кеширующего прокси"
+echo "========================================="
+echo
+
+# --------------------------------------------------
+echo "--- 1. API: ping ---"
+PONG=$(curl -s "${CACHE_API}/ping")
+if [ "$PONG" = "pong" ]; then
+    pass "ping вернул pong"
+else
+    fail "ping: ожидалось 'pong', получено '$PONG'"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 2. API: очистка кеша ---"
+CLEAR=$(curl -s -X POST "${CACHE_API}/clear")
+if echo "$CLEAR" | grep -q '"status":"ok"'; then
+    pass "clear отработал: $CLEAR"
+else
+    fail "clear: ответ не содержит status:ok: $CLEAR"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 3. API: stats после очистки ---"
+STATS=$(curl -s "${CACHE_API}/stats")
+if echo "$STATS" | jq -e '.file_count == 0' > /dev/null; then
+    pass "stats: file_count=0"
+else
+    fail "stats: ожидалось file_count=0, получено: $STATS"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 4. Параллельная загрузка requests (3 venv) ---"
+for i in 1 2 3; do
+    python3 -m venv venv$i
+done
+for i in 1 2 3; do
+    (source venv$i/bin/activate && pip install --no-cache-dir --trusted-host localhost -i ${PROXY}/pypi/simple/ requests > /dev/null 2>&1) &
+done
+wait
+# проверяем, что во всех venv пакет появился
+all_ok=true
+for i in 1 2 3; do
+    source venv$i/bin/activate
+    if ! python -c "import requests" 2>/dev/null; then
+        all_ok=false
+    fi
+done
+if $all_ok; then
+    pass "requests установлен во все 3 venv"
+else
+    fail "requests НЕ установлен хотя бы в одном venv"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 5. Проверка отсутствия дублей в кеше ---"
+FILE_COUNT=$(curl -s "${CACHE_API}/stats" | jq '.file_count')
+if [ "$FILE_COUNT" -ge 2 ]; then
+    pass "В кеше есть файлы (count=$FILE_COUNT), дубли не созданы"
+else
+    fail "Слишком мало файлов в кеше: $FILE_COUNT"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 6. X-Cache: MISS -> HIT (GET, wheel colorama) ---"
+curl -s -X POST "${CACHE_API}/clear" > /dev/null
+URL="${PROXY}/pypi/packages/colorama/colorama-0.4.6-py2.py3-none-any.whl"
+echo "Запрашиваем URL: $URL"
+
+# Сохраняем заголовки во временный файл
+TMPHEAD=$(mktemp)
+curl -s -D "$TMPHEAD" -o /dev/null "$URL"
+FIRST=$(grep -i "^X-Cache:" "$TMPHEAD" | tr -d '\r')
+
+sleep 0.5
+rm "$TMPHEAD"
+
+TMPHEAD=$(mktemp)
+curl -s -D "$TMPHEAD" -o /dev/null "$URL"
+SECOND=$(grep -i "^X-Cache:" "$TMPHEAD" | tr -d '\r')
+rm "$TMPHEAD"
+
+if echo "$FIRST" | grep -q "MISS"; then
+    pass "Первый запрос: X-Cache: MISS"
+else
+    fail "Первый запрос: ожидался MISS, получено '$FIRST'"
+fi
+
+if echo "$SECOND" | grep -q "HIT"; then
+    pass "Второй запрос: X-Cache: HIT"
+else
+    fail "Второй запрос: ожидался HIT, получено '$SECOND'"
+fi
+
+# --------------------------------------------------
+echo "--- 7. API: list ---"
+LIST=$(curl -s "${CACHE_API}/list")
+if echo "$LIST" | jq -e 'type == "array"' > /dev/null; then
+    pass "list вернул массив"
+else
+    fail "list: ожидался JSON-массив"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 8. API: delete одного файла ---"
+FIRST_FILE=$(echo "$LIST" | jq -r '.[0].name // empty')
+if [ -n "$FIRST_FILE" ]; then
+    DELRESP=$(curl -s -X POST "${CACHE_API}/delete?file=${FIRST_FILE}")
+    if echo "$DELRESP" | grep -q '"status":"ok"'; then
+        pass "Удалён файл $FIRST_FILE"
+    else
+        fail "delete не удался: $DELRESP"
+    fi
+else
+    fail "Нет файлов для удаления"
+fi
+echo
+
+# --------------------------------------------------
+echo "--- 9. Финальная очистка ---"
+curl -s -X POST "${CACHE_API}/clear" > /dev/null
+FINAL_STATS=$(curl -s "${CACHE_API}/stats" | jq '.file_count')
+if [ "$FINAL_STATS" -eq 0 ]; then
+    pass "Финальный clear: file_count=0"
+else
+    fail "После финального clear file_count=$FINAL_STATS"
+fi
+echo
+
+# --------------------------------------------------
+echo "========================================="
+echo -e "Результаты: ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed${NC}"
+echo "========================================="
+
+rm -rf $TMPDIR
+
+
+path: /toggle_proxy.sh
+----------------------------------------
+#!/bin/bash
+
+# Универсальный скрипт переключения прокси (macOS / Linux)
+# Использование: ./toggle_proxy.sh [on|off]
+
+PROXY_HOST="192.168.31.3:8080"
+PROXY_URL="http://${PROXY_HOST}"
+
+# Определяем ОС
+if [[ "$OSTYPE" == "darwin"* ]]; then
+    OS="macos"
+elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
+    OS="linux"
+else
+    echo "Неизвестная ОС: $OSTYPE"
+    exit 1
+fi
+
+# Функция для sudo (если доступен)
+maybe_sudo() {
+    if [ "$OS" = "macos" ] || [ "$EUID" -ne 0 ] 2>/dev/null; then
+        sudo "$@"
+    else
+        "$@"
+    fi
+}
+
+# Функция включения прокси
+enable_proxy() {
+    echo "🔄 Переключаем на прокси (${PROXY_URL})..."
+
+    # pip (работает одинаково)
+    mkdir -p ~/.config/pip 2>/dev/null
+    cat > ~/.config/pip/pip.conf << EOF
+[global]
+index-url = ${PROXY_URL}/pypi/simple/
+trusted-host = ${PROXY_HOST}
+EOF
+    echo "  ✓ pip настроен"
+
+    # apt (только Linux)
+    if [ "$OS" = "linux" ]; then
+        echo "Acquire::http::Proxy \"${PROXY_URL}/apt/\";" | maybe_sudo tee /etc/apt/apt.conf.d/00proxy > /dev/null
+        echo "  ✓ apt настроен"
+    else
+        echo "  - apt: не требуется на macOS"
+    fi
+
+    # Homebrew (macOS)
+    if [ "$OS" = "macos" ] && command -v brew &> /dev/null; then
+        export HOMEBREW_ARTIFACT_DOMAIN="${PROXY_URL}"
+        echo "  ✓ Homebrew настроен (для текущей сессии)"
+    fi
+
+    # Docker
+    if command -v docker &> /dev/null; then
+        DOCKER_CONFIG=""
+        if [ "$OS" = "macos" ]; then
+            DOCKER_CONFIG="$HOME/.docker/daemon.json"
+        else
+            DOCKER_CONFIG="/etc/docker/daemon.json"
+        fi
+
+        # Создаём директорию, если нужно
+        maybe_sudo mkdir -p "$(dirname "$DOCKER_CONFIG")" 2>/dev/null
+
+        echo '{"registry-mirrors":["'"${PROXY_URL}"'"]}' | maybe_sudo tee "$DOCKER_CONFIG" > /dev/null
+
+        # Перезапуск Docker
+        if [ "$OS" = "macos" ]; then
+            echo "  ⚠ Docker Desktop нужно перезапустить вручную"
+        else
+            maybe_sudo systemctl restart docker 2>/dev/null && echo "  ✓ Docker перезапущен" || echo "  ⚠ Docker: не удалось перезапустить"
+        fi
+    fi
+
+    # npm
+    if command -v npm &> /dev/null; then
+        npm config set registry "${PROXY_URL}/npm/" 2>/dev/null
+        echo "  ✓ npm настроен"
+    fi
+
+    # Hugging Face
+    export HF_ENDPOINT="${PROXY_URL}/hf"
+    echo "  ✓ HF_ENDPOINT установлен для текущей сессии"
+
+    echo ""
+    echo "✅ Прокси включён (${OS})"
+}
+
+# Функция отключения прокси
+disable_proxy() {
+    echo "🔄 Переключаем на прямые репозитории..."
+
+    # pip
+    mkdir -p ~/.config/pip 2>/dev/null
+    cat > ~/.config/pip/pip.conf << EOF
+[global]
+index-url = https://pypi.org/simple/
+EOF
+    echo "  ✓ pip настроен на pypi.org"
+
+    # apt
+    if [ "$OS" = "linux" ]; then
+        maybe_sudo rm -f /etc/apt/apt.conf.d/00proxy
+        echo "  ✓ apt: прокси удалён"
+    fi
+
+    # Homebrew (macOS)
+    if [ "$OS" = "macos" ]; then
+        unset HOMEBREW_ARTIFACT_DOMAIN
+        echo "  ✓ Homebrew: прокси удалён для текущей сессии"
+    fi
+
+    # Docker
+    if command -v docker &> /dev/null; then
+        DOCKER_CONFIG=""
+        if [ "$OS" = "macos" ]; then
+            DOCKER_CONFIG="$HOME/.docker/daemon.json"
+        else
+            DOCKER_CONFIG="/etc/docker/daemon.json"
+        fi
+
+        echo '{}' | maybe_sudo tee "$DOCKER_CONFIG" > /dev/null
+
+        if [ "$OS" = "linux" ]; then
+            maybe_sudo systemctl restart docker 2>/dev/null
+        fi
+        echo "  ✓ Docker настроен на прямые репозитории"
+    fi
+
+    # npm
+    if command -v npm &> /dev/null; then
+        npm config delete registry 2>/dev/null
+        echo "  ✓ npm: прокси удалён"
+    fi
+
+    # Hugging Face
+    unset HF_ENDPOINT
+    echo "  ✓ HF_ENDPOINT сброшен"
+
+    echo ""
+    echo "✅ Прямые репозитории включены (${OS})"
+}
+
+# Проверка доступности прокси
+check_proxy() {
+    if curl -s --max-time 2 --connect-timeout 2 "${PROXY_URL}/__cache__/ping" 2>/dev/null | grep -q "pong"; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# Главная логика
+case "${1}" in
+    on)
+        enable_proxy
+        ;;
+    off)
+        disable_proxy
+        ;;
+    *)
+        echo "⚙️  Определена ОС: ${OS}"
+        echo "Проверка прокси (${PROXY_URL})..."
+        if check_proxy; then
+            echo "✅ Прокси доступен"
+            echo ""
+            echo "Выберите действие:"
+            echo "  1) Включить прокси"
+            echo "  2) Оставить как есть"
+            read -p "Ваш выбор (1/2): " choice
+            if [ "$choice" = "1" ]; then
+                enable_proxy
+            fi
+        else
+            echo "❌ Прокси недоступен"
+            echo ""
+            echo "Выберите действие:"
+            echo "  1) Переключить на прямые репозитории"
+            echo "  2) Оставить как есть"
+            read -p "Ваш выбор (1/2): " choice
+            if [ "$choice" = "1" ]; then
+                disable_proxy
+            fi
+        fi
+        ;;
+esac
+
+# Показываем текущий статус
+echo ""
+echo "========================================="
+echo "  Текущий статус (${OS})"
+echo "========================================="
+
+# pip
+PIP_URL=$(pip config get global.index-url 2>/dev/null || echo "не настроен")
+echo "pip:  ${PIP_URL}"
+
+# npm
+if command -v npm &> /dev/null; then
+    NPM_REG=$(npm config get registry 2>/dev/null || echo "по умолчанию")
+    echo "npm:  ${NPM_REG}"
+fi
+
+# Hugging Face
+echo "HF:   ${HF_ENDPOINT:-по умолчанию}"
+
+# apt (только Linux)
+if [ "$OS" = "linux" ]; then
+    if [ -f /etc/apt/apt.conf.d/00proxy ]; then
+        echo "apt:  $(cat /etc/apt/apt.conf.d/00proxy)"
+    else
+        echo "apt:  прямой доступ"
+    fi
+fi
+
+# Homebrew (только macOS)
+if [ "$OS" = "macos" ]; then
+    echo "brew: ${HOMEBREW_ARTIFACT_DOMAIN:-прямой доступ}"
+fi
+
+# Docker
+echo ""
+echo "💡 Совет: для постоянного HF_ENDPOINT добавьте в ~/.bashrc или ~/.zshrc:"
+echo "   export HF_ENDPOINT=${PROXY_URL}/hf"
+
+
+path: /uniproxy.service
+----------------------------------------
+[Unit]
+Description=UniProxy - Universal Caching Proxy
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/uniproxy /etc/uniproxy/config.json
+Restart=always
+User=root
+WorkingDirectory=/opt/uniproxy
+
+[Install]
+WantedBy=multi-user.target
+
+
+path: /upstream/upstream.go
+----------------------------------------
+package upstream
+
+import (
+    "strings"
+    "uniproxy/config"
+)
+
+// Select выбирает подходящий upstream для данного пути
+func Select(path string, upstreams []config.Upstream) *config.Upstream {
+    for i := range upstreams {
+        if strings.HasPrefix(path, upstreams[i].Prefix) {
+            return &upstreams[i]
+        }
+    }
+    return nil
+}
+
+
+=== SUMMARY ===
+included: 11
+skipped(binary): 0
+skipped(size): 1
+skipped(ext): 0
+totalBytes(approx): 27148
