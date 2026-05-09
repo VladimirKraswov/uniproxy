@@ -1,0 +1,12 @@
+{
+  "listen": ":8080",
+  "cache_dir": "./cache_storage",
+  "base_path": "/__cache__",
+  "upstreams": [
+    {
+      "prefix": "/pypi/",
+      "target": "https://pypi.org/",
+      "cache_ttl": 0
+    }
+  ]
+}
